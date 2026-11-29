@@ -1,0 +1,10 @@
+{
+  "name": "Facial Recognition Studio",
+  "short_name": "FacialRec",
+  "description": "Real-time browser facial recognition, biometric readout, and local identity matching.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0a0c0f",
+  "theme_color": "#0a0c0f"
+}
+

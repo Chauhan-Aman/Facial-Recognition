@@ -9,11 +9,13 @@
     <meta name="keywords"
         content="Facial Recognition, AI, Machine Learning, Age Detection, Gender Prediction, Emotion Analysis, Real-time Scanning">
     <meta name="author" content="Aman Chauhan">
+    <meta name="theme-color" content="#0a0c0f">
     <title>Facial Recognition</title>
-    <link rel="stylesheet" href="./css/styles.css?v=5">
-    <link rel="stylesheet" href="./css/typing.css?v=5">
-    <link rel="stylesheet" href="./css/blink.css?v=5">
-    <link rel="stylesheet" href="./css/GridScan.css?v=5">
+    <link rel="manifest" href="./manifest.webmanifest">
+    <link rel="stylesheet" href="./css/styles.css?v=6">
+    <link rel="stylesheet" href="./css/typing.css?v=6">
+    <link rel="stylesheet" href="./css/blink.css?v=6">
+    <link rel="stylesheet" href="./css/GridScan.css?v=6">
 </head>
 
 <body>
@@ -41,6 +43,11 @@
             <label class="control-item control-toggle" for="toggle-landmarks">
                 <input type="checkbox" id="toggle-landmarks" checked>
                 <span>Landmarks</span>
+            </label>
+
+            <label class="control-item control-toggle" for="toggle-identity" title="Lazy-loads face recognition model (~6.5 MB) for local 1:N matching">
+                <input type="checkbox" id="toggle-identity">
+                <span>Identity</span>
             </label>
 
             <button id="intro-toggle-btn" class="btn btn-ghost" type="button">Skip Intro</button>
@@ -97,6 +104,7 @@
 
                 <div id="screenshot-container" class="screenshot-frame">
                     <img id="screenshot" alt="Captured subject frame">
+                    <canvas id="snapshot-canvas" class="snapshot-canvas"></canvas>
                     <div id="screenshot-empty" class="screenshot-empty">No snapshot captured yet</div>
                     <span id="capture-meta" class="capture-badge" hidden></span>
                     <div class="scanning-overlay"></div>
@@ -127,6 +135,21 @@
                             </div>
                         </div>
 
+                        <div class="signal-strip">
+                            <div class="signal-cell">
+                                <span class="metric-label">POSE</span>
+                                <span id="metric-pose" class="signal-value">--</span>
+                            </div>
+                            <div class="signal-cell">
+                                <span class="metric-label">LIVENESS</span>
+                                <span id="metric-liveness" class="signal-value">--</span>
+                            </div>
+                            <div id="identity-metric-cell" class="signal-cell" hidden>
+                                <span class="metric-label">IDENTITY</span>
+                                <span id="metric-identity" class="signal-value">--</span>
+                            </div>
+                        </div>
+
                         <div class="expressions-section">
                             <div class="section-heading">
                                 <span>EXPRESSION SIGNALS</span>
@@ -136,7 +159,25 @@
                         </div>
                     </div>
 
-                    <p class="readout-footnote">Approximate biometric estimates smoothed across frames.</p>
+                    <div id="identity-panel" class="identity-panel" hidden>
+                        <div class="section-heading">
+                            <span>LOCAL IDENTITY ENROLLMENT</span>
+                            <span id="identity-count" class="top-emotion">0 saved</span>
+                        </div>
+                        <form id="enroll-form" class="enroll-form">
+                            <input id="enroll-name-input" type="text" maxlength="32" placeholder="Name (e.g. Aman)" aria-label="Subject name">
+                            <button id="enroll-btn" class="btn btn-primary btn-sm" type="submit">Enroll Face</button>
+                        </form>
+                        <div id="enrolled-list" class="enrolled-list"></div>
+                    </div>
+
+                    <div class="inspector-footer">
+                        <p class="readout-footnote">Approximate local biometrics · zero cloud upload.</p>
+                        <div class="export-actions">
+                            <button id="export-png-btn" class="btn btn-ghost btn-sm" type="button" disabled>PNG</button>
+                            <button id="export-json-btn" class="btn btn-ghost btn-sm" type="button">JSON</button>
+                        </div>
+                    </div>
                 </div>
 
                 <span id="predictive-results" class="sr-only" aria-hidden="true"></span>
@@ -147,8 +188,9 @@
     <canvas id="canvasimg" hidden></canvas>
 
     <script src="./scripts/face-api.min.js"></script>
-    <script src="./scripts/Script.js?v=5"></script>
-    <script src="./scripts/transitions.js?v=5"></script>
+    <script src="./scripts/biometrics.js?v=6"></script>
+    <script src="./scripts/Script.js?v=6"></script>
+    <script src="./scripts/transitions.js?v=6"></script>
 </body>
 
 </html>
