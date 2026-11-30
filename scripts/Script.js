@@ -19,14 +19,6 @@ const EXPRESSION_ORDER = [
     "disgusted",
 ];
 
-const TINY_OPTIONS_BY_SIZE = Object.fromEntries(
-    TINY_INPUT_SIZES.map((size) => [
-        size,
-        new faceapi.TinyFaceDetectorOptions({ inputSize: size, scoreThreshold: 0.5 }),
-    ])
-);
-const SSD_DETECTOR_OPTIONS = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 });
-
 const getDetectionBox = (det) => (det.detection ? det.detection.box : det.box);
 
 /**
@@ -61,41 +53,258 @@ const formatFacePredictions = (faces) =>
     });
 
 /**
- * Loads only the models required for active detector + optional identity mode.
+ * Creates a Worker-backed inference client (@vladmandic/face-api + OffscreenCanvas)
+ * with an automatic main-thread fallback if Worker/OffscreenCanvas isn't supported.
  */
-const ensureModelsLoaded = async (mode, includeIdentity = false) => {
-    const loaders = [];
+const createInferenceClient = () => {
+    const canUseWorker =
+        typeof Worker !== "undefined" &&
+        typeof OffscreenCanvas !== "undefined" &&
+        typeof createImageBitmap !== "undefined";
 
-    if (!faceapi.nets.ageGenderNet.isLoaded) {
-        loaders.push(faceapi.nets.ageGenderNet.loadFromUri(MODEL_URI));
-    }
-    if (!faceapi.nets.faceExpressionNet.isLoaded) {
-        loaders.push(faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URI));
-    }
+    const createWorkerEngine = () => {
+        const worker = new Worker("./scripts/inference.worker.js?v=7");
+        let nextId = 1;
+        const pending = new Map();
 
-    if (mode === "ssd") {
-        if (!faceapi.nets.ssdMobilenetv1.isLoaded) {
-            loaders.push(faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URI));
-        }
-        if (!faceapi.nets.faceLandmark68Net.isLoaded) {
-            loaders.push(faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URI));
-        }
-    } else {
-        if (!faceapi.nets.tinyFaceDetector.isLoaded) {
-            loaders.push(faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URI));
-        }
-        if (!faceapi.nets.faceLandmark68TinyNet.isLoaded) {
-            loaders.push(faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URI));
-        }
-    }
+        worker.onmessage = (event) => {
+            const data = event.data;
+            const entry = pending.get(data.id);
+            if (!entry) return;
+            pending.delete(data.id);
+            if (data.ok) entry.resolve(data);
+            else entry.reject(new Error(data.error || "Worker inference failed"));
+        };
 
-    if (includeIdentity && !faceapi.nets.faceRecognitionNet.isLoaded) {
-        loaders.push(faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URI));
-    }
+        worker.onerror = (err) => {
+            const error = new Error(err?.message || "Inference worker crashed");
+            pending.forEach((entry) => entry.reject(error));
+            pending.clear();
+        };
 
-    if (loaders.length > 0) {
-        await Promise.all(loaders);
-    }
+        const call = (type, payload, transfer = []) =>
+            new Promise((resolve, reject) => {
+                const id = nextId++;
+                pending.set(id, { resolve, reject });
+                worker.postMessage({ id, type, ...payload }, transfer);
+            });
+
+        return {
+            kind: "Worker",
+            init: (mode, includeIdentity) => call("init", { mode, includeIdentity }),
+            ensureModels: (mode, includeIdentity) => call("ensureModels", { mode, includeIdentity }),
+            detectFrame: async (sourceEl, opts) => {
+                const bitmap = await createImageBitmap(sourceEl);
+                return call("detectFrame", { bitmap, ...opts }, [bitmap]);
+            },
+            detectImage: async (sourceEl, opts) => {
+                const bitmap = await createImageBitmap(sourceEl);
+                return call("detectImage", { bitmap, ...opts }, [bitmap]);
+            },
+            extractDescriptor: (source, faceIndex) =>
+                call("extractDescriptor", { source, faceIndex }),
+            terminate: () => worker.terminate(),
+        };
+    };
+
+    const loadFaceApiScript = () =>
+        new Promise((resolve, reject) => {
+            if (typeof window.faceapi !== "undefined") {
+                resolve();
+                return;
+            }
+            const script = document.createElement("script");
+            script.src = "./scripts/face-api.min.js?v=7";
+            script.onload = resolve;
+            script.onerror = () => reject(new Error("Failed to load face-api.min.js"));
+            document.head.appendChild(script);
+        });
+
+    const createMainThreadEngine = () => {
+        let lastFrameDetections = [];
+        let lastImageDetections = [];
+        let lastFrameCanvas = null;
+        let lastImageSource = null;
+
+        const getOptions = (mode, tinyInputSize) =>
+            mode === "ssd"
+                ? new window.faceapi.SsdMobilenetv1Options({ minConfidence: 0.5 })
+                : new window.faceapi.TinyFaceDetectorOptions({
+                    inputSize: tinyInputSize || 320,
+                    scoreThreshold: 0.5,
+                });
+
+        const ensure = async (mode, includeIdentity) => {
+            await loadFaceApiScript();
+            await window.faceapi.tf.ready();
+            const loaders = [];
+            if (!faceapi.nets.ageGenderNet.isLoaded) {
+                loaders.push(faceapi.nets.ageGenderNet.loadFromUri(MODEL_URI));
+            }
+            if (!faceapi.nets.faceExpressionNet.isLoaded) {
+                loaders.push(faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URI));
+            }
+            if (mode === "ssd") {
+                if (!faceapi.nets.ssdMobilenetv1.isLoaded) {
+                    loaders.push(faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URI));
+                }
+                if (!faceapi.nets.faceLandmark68Net.isLoaded) {
+                    loaders.push(faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URI));
+                }
+            } else {
+                if (!faceapi.nets.tinyFaceDetector.isLoaded) {
+                    loaders.push(faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URI));
+                }
+                if (!faceapi.nets.faceLandmark68TinyNet.isLoaded) {
+                    loaders.push(faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URI));
+                }
+            }
+            if (includeIdentity && !faceapi.nets.faceRecognitionNet.isLoaded) {
+                loaders.push(faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URI));
+            }
+            if (loaders.length > 0) await Promise.all(loaders);
+            return { backend: faceapi.tf.getBackend(), tfjs: faceapi.tf.version_core };
+        };
+
+        const frameCanvas = document.createElement("canvas");
+        const frameCtx = frameCanvas.getContext("2d");
+
+        return {
+            kind: "Main",
+            init: ensure,
+            ensureModels: ensure,
+            detectFrame: async (sourceEl, { mode, tinyInputSize, showLandmarks, needAttributes, computeIdentity }) => {
+                const vw = sourceEl.videoWidth || sourceEl.width;
+                const vh = sourceEl.videoHeight || sourceEl.height;
+                if (frameCanvas.width !== vw || frameCanvas.height !== vh) {
+                    frameCanvas.width = vw;
+                    frameCanvas.height = vh;
+                }
+                frameCtx.drawImage(sourceEl, 0, 0, vw, vh);
+                lastFrameCanvas = frameCanvas;
+
+                const options = getOptions(mode, tinyInputSize);
+                const useTiny = mode !== "ssd";
+                const detections = showLandmarks
+                    ? await faceapi.detectAllFaces(frameCanvas, options).withFaceLandmarks(useTiny)
+                    : await faceapi.detectAllFaces(frameCanvas, options);
+                lastFrameDetections = detections;
+
+                if (detections.length === 0) return { detections: [] };
+
+                let ageGenderList = null;
+                let expressionsList = null;
+                let descriptorList = null;
+
+                if (needAttributes) {
+                    const regions = detections.map((d) => d.alignedRect || d.detection || d);
+                    const crops = await faceapi.extractFaces(frameCanvas, regions);
+                    const runIdentity = computeIdentity && faceapi.nets.faceRecognitionNet.isLoaded;
+                    [ageGenderList, expressionsList, descriptorList] = await Promise.all([
+                        Promise.all(crops.map((c) => faceapi.nets.ageGenderNet.predictAgeAndGender(c))),
+                        Promise.all(crops.map((c) => faceapi.nets.faceExpressionNet.predictExpressions(c))),
+                        runIdentity
+                            ? Promise.all(crops.map((c) => faceapi.nets.faceRecognitionNet.computeFaceDescriptor(c)))
+                            : Promise.resolve(null),
+                    ]);
+                }
+
+                return {
+                    detections: detections.map((det, idx) => {
+                        const box = getDetectionBox(det);
+                        const ag = ageGenderList?.[idx];
+                        const expr = expressionsList?.[idx];
+                        return {
+                            box: { x: box.x, y: box.y, width: box.width, height: box.height },
+                            positions: det.landmarks ? det.landmarks.positions.map((p) => ({ x: p.x, y: p.y })) : null,
+                            ageGender: ag ? { age: ag.age, gender: ag.gender, genderProbability: ag.genderProbability } : null,
+                            expressions: expr ? { ...expr } : null,
+                            descriptor: descriptorList?.[idx] ? new Float32Array(descriptorList[idx]) : null,
+                        };
+                    }),
+                };
+            },
+            detectImage: async (sourceEl, { mode, tinyInputSize, includeIdentity }) => {
+                await ensure(mode, includeIdentity);
+                lastImageSource = sourceEl;
+                const options = getOptions(mode, tinyInputSize);
+                const useTiny = mode !== "ssd";
+
+                let task = faceapi
+                    .detectAllFaces(sourceEl, options)
+                    .withFaceLandmarks(useTiny)
+                    .withAgeAndGender()
+                    .withFaceExpressions();
+                if (includeIdentity) task = task.withFaceDescriptors();
+
+                const rawDets = await task;
+                lastImageDetections = rawDets;
+                const width = sourceEl.naturalWidth || sourceEl.width || 720;
+                const height = sourceEl.naturalHeight || sourceEl.height || 480;
+
+                return {
+                    width,
+                    height,
+                    detections: rawDets.map((det) => {
+                        const box = getDetectionBox(det);
+                        return {
+                            box: { x: box.x, y: box.y, width: box.width, height: box.height },
+                            positions: det.landmarks ? det.landmarks.positions.map((p) => ({ x: p.x, y: p.y })) : null,
+                            age: det.age,
+                            gender: det.gender,
+                            genderProbability: det.genderProbability,
+                            expressions: det.expressions ? { ...det.expressions } : null,
+                            descriptor: det.descriptor ? new Float32Array(det.descriptor) : null,
+                        };
+                    }),
+                };
+            },
+            extractDescriptor: async (source, faceIndex) => {
+                await ensure("tiny", true);
+                const list = source === "image" ? lastImageDetections : lastFrameDetections;
+                const srcEl = source === "image" ? lastImageSource : lastFrameCanvas;
+                const det = list[faceIndex] || list[0];
+                if (!det || !srcEl) return { descriptor: null };
+                if (det.descriptor) return { descriptor: new Float32Array(det.descriptor) };
+                const region = det.alignedRect || det.detection || det;
+                const [crop] = await faceapi.extractFaces(srcEl, [region]);
+                const descriptor = crop ? await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(crop) : null;
+                return { descriptor: descriptor ? new Float32Array(descriptor) : null };
+            },
+        };
+    };
+
+    let activeEngine = null;
+
+    const init = async (mode, includeIdentity) => {
+        if (canUseWorker && !activeEngine) {
+            try {
+                const workerEngine = createWorkerEngine();
+                const info = await workerEngine.init(mode, includeIdentity);
+                activeEngine = workerEngine;
+                return { ...info, kind: workerEngine.kind };
+            } catch (err) {
+                console.warn("Worker inference unavailable, falling back to main thread:", err);
+            }
+        }
+        if (!activeEngine) {
+            activeEngine = createMainThreadEngine();
+        }
+        const info = await activeEngine.init(mode, includeIdentity);
+        return { ...info, kind: activeEngine.kind };
+    };
+
+    return {
+        init,
+        ensureModels: (mode, includeIdentity) =>
+            activeEngine ? activeEngine.ensureModels(mode, includeIdentity) : init(mode, includeIdentity),
+        detectFrame: (sourceEl, opts) => activeEngine.detectFrame(sourceEl, opts),
+        detectImage: async (sourceEl, opts) => {
+            if (!activeEngine) await init(opts.mode, opts.includeIdentity);
+            return activeEngine.detectImage(sourceEl, opts);
+        },
+        extractDescriptor: (source, faceIndex) => activeEngine.extractDescriptor(source, faceIndex),
+    };
 };
 
 /**
@@ -150,7 +359,7 @@ const createAttributeTracker = () => {
                 return true;
             });
         },
-        updateWithFreshAttributes: (detections, ageGenderList, expressionsList, identityList = null) => {
+        updateWithFreshAttributes: (detections, identityList = null) => {
             const used = new Set();
             const nextTracks = detections.map((det, i) => {
                 const box = getDetectionBox(det);
@@ -158,7 +367,7 @@ const createAttributeTracker = () => {
                 if (matchIdx !== -1) used.add(matchIdx);
                 const prev = matchIdx !== -1 ? tracks[matchIdx] : null;
 
-                const rawAG = ageGenderList[i];
+                const rawAG = det.ageGender;
                 const rawMaleProb = rawAG.gender === "male"
                     ? rawAG.genderProbability
                     : 1 - rawAG.genderProbability;
@@ -170,7 +379,7 @@ const createAttributeTracker = () => {
                 const age = prev
                     ? prev.age * (1 - SMOOTHING_ALPHA) + rawAG.age * SMOOTHING_ALPHA
                     : rawAG.age;
-                const expressions = blendExpressions(prev?.expressions, expressionsList[i]);
+                const expressions = blendExpressions(prev?.expressions, det.expressions);
                 const identity = identityList ? identityList[i] : prev?.identity || null;
 
                 return {
@@ -228,6 +437,7 @@ const createReadoutRenderer = ({ onFaceSelect } = {}) => {
     const livenessEl = document.getElementById("metric-liveness");
     const identityCellEl = document.getElementById("identity-metric-cell");
     const identityEl = document.getElementById("metric-identity");
+    const timelineSectionEl = document.getElementById("timeline-section");
     const topEmotionEl = document.getElementById("top-emotion-label");
     const listEl = document.getElementById("expressions-list");
     const predictiveResultsEl = document.getElementById("predictive-results");
@@ -235,6 +445,7 @@ const createReadoutRenderer = ({ onFaceSelect } = {}) => {
     let selectedFaceIdx = 0;
     let lastPredictions = [];
     let lastOrderKey = "";
+    let lastSignalMeta = {};
     const rowsByEmotion = new Map();
 
     EXPRESSION_ORDER.forEach((emotion) => {
@@ -293,8 +504,6 @@ const createReadoutRenderer = ({ onFaceSelect } = {}) => {
         });
     };
 
-    let lastSignalMeta = {};
-
     const render = (predictions, emptyMessage = null, signalMeta = {}) => {
         lastPredictions = predictions;
         lastSignalMeta = signalMeta;
@@ -329,7 +538,7 @@ const createReadoutRenderer = ({ onFaceSelect } = {}) => {
             const showIdentity = Boolean(signalMeta.identityEnabled);
             identityCellEl.hidden = !showIdentity;
             if (showIdentity) {
-                if (face.identity && face.identity !== "Unknown") {
+                if (face.identity && face.identity !== "unknown" && face.identity !== "Unknown") {
                     identityEl.textContent = face.identityDistance !== null
                         ? `${face.identity} (${face.identityDistance})`
                         : face.identity;
@@ -337,6 +546,10 @@ const createReadoutRenderer = ({ onFaceSelect } = {}) => {
                     identityEl.textContent = signalMeta.hasSubjects ? "Unknown" : "No profiles";
                 }
             }
+        }
+
+        if (timelineSectionEl) {
+            timelineSectionEl.hidden = Boolean(signalMeta.hideTimeline);
         }
 
         const sorted = face.expressions || [];
@@ -390,12 +603,20 @@ const stopCurrentStream = () => {
 window.addEventListener("pagehide", stopCurrentStream);
 
 const syncStageAspect = (videoFeedEl) => {
-    const vw = videoFeedEl.videoWidth || 720;
-    const vh = videoFeedEl.videoHeight || 480;
+    const vw = videoFeedEl.videoWidth || 1280;
+    const vh = videoFeedEl.videoHeight || 720;
     const aspect = `${vw} / ${vh}`;
+    const arRatio = String(vw / vh);
     const feedStage = document.getElementById("feed-stage");
+    const stageCol = document.querySelector(".stage-column");
     const screenshotContainer = document.getElementById("screenshot-container");
-    if (feedStage) feedStage.style.aspectRatio = aspect;
+    if (feedStage) {
+        feedStage.style.aspectRatio = aspect;
+        feedStage.style.setProperty("--stage-ar", arRatio);
+    }
+    if (stageCol) {
+        stageCol.style.setProperty("--stage-ar", arRatio);
+    }
     if (screenshotContainer && !screenshotContainer.dataset.customAspect) {
         screenshotContainer.style.aspectRatio = aspect;
     }
@@ -431,8 +652,8 @@ const initCamera = async (deviceId = null) => {
     stopCurrentStream();
 
     const videoConstraints = deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 720 }, height: { ideal: 480 } }
-        : { width: { ideal: 720 }, height: { ideal: 480 }, facingMode: "user" };
+        ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+        : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" };
 
     const stream = await navigator.mediaDevices.getUserMedia({
         video: videoConstraints,
@@ -479,6 +700,7 @@ const initCamera = async (deviceId = null) => {
 };
 
 window.cameraReadyPromise = initCamera();
+window.cameraReadyPromise.catch(() => {});
 
 // Register offline Service Worker on supported secure/localhost origins
 if (
@@ -494,6 +716,7 @@ if (
 
 document.addEventListener("DOMContentLoaded", () => {
     const Biometrics = window.Biometrics;
+    const engine = createInferenceClient();
 
     const workspace = document.getElementById("container");
     const inspector = document.getElementById("analyze-results");
@@ -520,24 +743,28 @@ document.addEventListener("DOMContentLoaded", () => {
     const enrollNameInput = document.getElementById("enroll-name-input");
     const enrolledListEl = document.getElementById("enrolled-list");
     const identityCountEl = document.getElementById("identity-count");
+    const timelineCanvas = document.getElementById("emotion-timeline-canvas");
+    const timelineSummaryEl = document.getElementById("timeline-summary");
     const exportPngBtn = document.getElementById("export-png-btn");
     const exportJsonBtn = document.getElementById("export-json-btn");
     const perfStatsEl = document.getElementById("perf-stats");
     const canvasimg = document.getElementById("canvasimg");
     const screenshotCtx = canvasimg.getContext("2d");
 
-    const frameCanvas = document.createElement("canvas");
-    const frameCtx = frameCanvas.getContext("2d");
     const tracker = createAttributeTracker();
     const livenessTracker = Biometrics.createLivenessTracker();
+    const emotionTimeline = Biometrics.createEmotionTimeline(timelineCanvas, timelineSummaryEl);
 
     let activeMode = detectorSelect ? detectorSelect.value : "tiny";
+    let runtimeLabel = "Worker";
+    let runtimeBackend = "webgl";
     let tinySizeIdx = TINY_INPUT_SIZES.indexOf(320);
     let slowStreak = 0;
     let fastStreak = 0;
     let showLandmarks = landmarksToggle ? landmarksToggle.checked : true;
     let identityEnabled = identityToggle ? identityToggle.checked : false;
     let isSwitchingModel = false;
+    let modelSwitchSeq = 0;
     let isSwitchingCamera = false;
     let readoutSource = "live"; // "live" | "snapshot"
 
@@ -580,6 +807,7 @@ document.addEventListener("DOMContentLoaded", () => {
             ? snapshotPredictions[readoutRenderer.getSelectedFaceIndex()]?.pose || "Static"
             : latestLiveness.pose,
         liveness: isSnapshot ? "Static capture" : latestLiveness.status,
+        hideTimeline: !cameraPermissionGranted && emotionTimeline.getPoints().length === 0,
     });
 
     const renderEnrolledList = () => {
@@ -652,39 +880,19 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     };
 
-    const getActiveDetectorOptions = () => {
-        if (activeMode === "ssd") return SSD_DETECTOR_OPTIONS;
-        return TINY_OPTIONS_BY_SIZE[TINY_INPUT_SIZES[tinySizeIdx]];
-    };
-
     const analyzeSnapshotSource = async (sourceEl) => {
-        await ensureModelsLoaded(activeMode, identityEnabled);
-        const detectorOptions = getActiveDetectorOptions();
-        const useTinyLandmarks = activeMode !== "ssd";
-
-        let task = faceapi
-            .detectAllFaces(sourceEl, detectorOptions)
-            .withFaceLandmarks(useTinyLandmarks)
-            .withAgeAndGender()
-            .withFaceExpressions();
-
-        if (identityEnabled) {
-            task = task.withFaceDescriptors();
-        }
-
-        const rawDets = await task;
-        const sourceWidth = sourceEl.naturalWidth || sourceEl.width || 720;
-        const sourceHeight = sourceEl.naturalHeight || sourceEl.height || 480;
-        snapshotCanvas.width = sourceWidth;
-        snapshotCanvas.height = sourceHeight;
-
-        snapshotDetections = faceapi.resizeResults(rawDets, {
-            width: sourceWidth,
-            height: sourceHeight,
+        const result = await engine.detectImage(sourceEl, {
+            mode: activeMode,
+            tinyInputSize: TINY_INPUT_SIZES[tinySizeIdx],
+            includeIdentity: identityEnabled,
         });
-        snapshotDescriptors = rawDets.map((d) => d.descriptor || null);
 
-        const enriched = rawDets.map((det) => {
+        snapshotCanvas.width = result.width;
+        snapshotCanvas.height = result.height;
+        snapshotDetections = result.detections;
+        snapshotDescriptors = result.detections.map((d) => d.descriptor || null);
+
+        const enriched = result.detections.map((det) => {
             const match = identityEnabled && faceMatcher && det.descriptor
                 ? faceMatcher.findBestMatch(det.descriptor)
                 : null;
@@ -693,7 +901,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 gender: det.gender,
                 genderProbability: det.genderProbability,
                 expressions: det.expressions,
-                pose: det.landmarks ? Biometrics.estimateHeadPose(det.landmarks) : null,
+                pose: det.positions ? Biometrics.estimateHeadPose(det.positions) : null,
                 identity: match ? { label: match.label, distance: match.distance } : null,
             };
         });
@@ -805,7 +1013,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const trimmed = name.trim();
         if (!trimmed) return;
 
-        await ensureModelsLoaded(activeMode, true);
+        await engine.ensureModels(activeMode, true);
         const faceIdx = readoutRenderer.getSelectedFaceIndex();
         let descriptor = null;
 
@@ -817,14 +1025,8 @@ document.addEventListener("DOMContentLoaded", () => {
         } else {
             descriptor = latestLiveDescriptors[faceIdx] || null;
             if (!descriptor && latestLiveDetections[faceIdx]) {
-                const region =
-                    latestLiveDetections[faceIdx].alignedRect ||
-                    latestLiveDetections[faceIdx].detection ||
-                    latestLiveDetections[faceIdx];
-                const [crop] = await faceapi.extractFaces(frameCanvas, [region]);
-                if (crop) {
-                    descriptor = await faceapi.nets.faceRecognitionNet.computeFaceDescriptor(crop);
-                }
+                const res = await engine.extractDescriptor("live", faceIdx);
+                descriptor = res.descriptor;
             }
         }
 
@@ -902,7 +1104,8 @@ document.addEventListener("DOMContentLoaded", () => {
             setStatusIndicator("loading", "Loading ID Net");
             if (perfStatsEl) perfStatsEl.textContent = "Loading FaceRecognition (~6.5 MB)...";
             try {
-                await ensureModelsLoaded(activeMode, true);
+                const info = await engine.ensureModels(activeMode, true);
+                if (info?.backend) runtimeBackend = info.backend;
                 lastAttributeTime = 0;
                 if (img.classList.contains("has-image")) {
                     await analyzeSnapshotSource(img);
@@ -936,11 +1139,13 @@ document.addEventListener("DOMContentLoaded", () => {
         exportJsonBtn.addEventListener("click", () => {
             Biometrics.exportTelemetryJson({
                 exportedAt: new Date().toISOString(),
+                runtime: `${runtimeLabel} (${runtimeBackend})`,
                 source: readoutSource,
                 detector: activeMode,
                 tinyInputSize: activeMode === "tiny" ? TINY_INPUT_SIZES[tinySizeIdx] : null,
                 liveness: readoutSource === "live" ? latestLiveness : null,
                 faces: readoutSource === "snapshot" ? snapshotPredictions : window.latestFacePredictions,
+                sessionTimeline: emotionTimeline.getPoints(),
             });
         });
     }
@@ -948,6 +1153,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (detectorSelect) {
         detectorSelect.addEventListener("change", async (event) => {
             const nextMode = event.target.value;
+            const seq = ++modelSwitchSeq;
             isSwitchingModel = true;
             setStatusIndicator("loading", "Switching");
             if (perfStatsEl) {
@@ -956,7 +1162,8 @@ document.addEventListener("DOMContentLoaded", () => {
                     : "Switching to TinyFace...";
             }
             try {
-                await ensureModelsLoaded(nextMode, identityEnabled);
+                await engine.ensureModels(nextMode, identityEnabled);
+                if (seq !== modelSwitchSeq) return;
                 activeMode = nextMode;
                 slowStreak = 0;
                 fastStreak = 0;
@@ -973,7 +1180,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     );
                 }
             } finally {
-                isSwitchingModel = false;
+                if (seq === modelSwitchSeq) {
+                    isSwitchingModel = false;
+                }
             }
         });
     }
@@ -994,6 +1203,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 await initCamera(nextDeviceId);
                 tracker.reset();
                 livenessTracker.reset();
+                emotionTimeline.clear();
                 lastAttributeTime = 0;
                 setStatusIndicator(
                     window.recognitionPaused ? "paused" : "live",
@@ -1024,10 +1234,6 @@ document.addEventListener("DOMContentLoaded", () => {
         if (canvas.width !== vw || canvas.height !== vh) {
             canvas.width = vw;
             canvas.height = vh;
-        }
-        if (frameCanvas.width !== vw || frameCanvas.height !== vh) {
-            frameCanvas.width = vw;
-            frameCanvas.height = vh;
         }
     };
 
@@ -1070,6 +1276,7 @@ document.addEventListener("DOMContentLoaded", () => {
             window.recognitionPaused ||
             videoFeedEl.readyState < 2 ||
             videoFeedEl.paused ||
+            !videoFeedEl.videoWidth ||
             videoFeedEl.style.display === "none"
         ) {
             if (window.recognitionPaused || videoFeedEl.style.display === "none") {
@@ -1088,16 +1295,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
         try {
             syncCanvasResolution();
-            frameCtx.drawImage(videoFeedEl, 0, 0, frameCanvas.width, frameCanvas.height);
+            const needAttributeRefresh =
+                !tracker.hasAllAttributes(latestLiveDetections) ||
+                now - lastAttributeTime >= ATTRIBUTE_REFRESH_MS;
+            const computeIdentity = identityEnabled && Boolean(faceMatcher);
 
-            const detectorOptions = getActiveDetectorOptions();
-            const useTinyLandmarks = activeMode !== "ssd";
-
-            const detections = showLandmarks
-                ? await faceapi
-                    .detectAllFaces(frameCanvas, detectorOptions)
-                    .withFaceLandmarks(useTinyLandmarks)
-                : await faceapi.detectAllFaces(frameCanvas, detectorOptions);
+            const res = await engine.detectFrame(videoFeedEl, {
+                mode: activeMode,
+                tinyInputSize: TINY_INPUT_SIZES[tinySizeIdx],
+                showLandmarks,
+                needAttributes: needAttributeRefresh,
+                computeIdentity,
+            });
+            const detections = res.detections || [];
 
             canvasCtx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -1117,64 +1327,29 @@ document.addEventListener("DOMContentLoaded", () => {
                     readoutRenderer.getSelectedFaceIndex(),
                     detections.length - 1
                 );
-                const selectedDet = detections[selectedIdx];
-                latestLiveness = livenessTracker.update(selectedDet?.landmarks || null);
+                latestLiveness = livenessTracker.update(detections[selectedIdx]?.positions || null);
 
-                const needAttributeRefresh =
-                    !tracker.hasAllAttributes(detections) ||
-                    now - lastAttributeTime >= ATTRIBUTE_REFRESH_MS;
-
+                const hasFreshAttrs = detections.every((d) => d.ageGender && d.expressions);
                 let attributes;
-                if (needAttributeRefresh) {
-                    const regions = detections.map((d) => d.alignedRect || d.detection || d);
-                    const faceCanvases = await faceapi.extractFaces(frameCanvas, regions);
-                    const computeIdentities =
-                        identityEnabled &&
-                        faceapi.nets.faceRecognitionNet.isLoaded &&
-                        Boolean(faceMatcher);
-
-                    const [ageGenderList, expressionsList, descriptorList] = await Promise.all([
-                        Promise.all(
-                            faceCanvases.map((c) => faceapi.nets.ageGenderNet.predictAgeAndGender(c))
-                        ),
-                        Promise.all(
-                            faceCanvases.map((c) => faceapi.nets.faceExpressionNet.predictExpressions(c))
-                        ),
-                        computeIdentities
-                            ? Promise.all(
-                                faceCanvases.map((c) =>
-                                    faceapi.nets.faceRecognitionNet.computeFaceDescriptor(c)
-                                )
-                            )
-                            : Promise.resolve(null),
-                    ]);
-
+                if (hasFreshAttrs) {
+                    const descriptorList = detections.map((d) => d.descriptor || null);
                     let identityList = null;
-                    if (descriptorList) {
+                    if (computeIdentity && descriptorList.some(Boolean)) {
                         latestLiveDescriptors = descriptorList;
-                        identityList = descriptorList.map((desc) => {
-                            const match = faceMatcher.findBestMatch(desc);
-                            return { label: match.label, distance: match.distance };
-                        });
+                        identityList = descriptorList.map((desc) =>
+                            desc ? faceMatcher.findBestMatch(desc) : null
+                        );
                     } else if (!identityEnabled) {
                         latestLiveDescriptors = [];
                     }
 
-                    attributes = tracker.updateWithFreshAttributes(
-                        detections,
-                        ageGenderList,
-                        expressionsList,
-                        identityList
-                    );
+                    attributes = tracker.updateWithFreshAttributes(detections, identityList);
                     lastAttributeTime = now;
                 } else {
                     attributes = tracker.attachCachedAttributes(detections);
                 }
 
-                const displaySize = { width: canvas.width, height: canvas.height };
-                const resizedDetections = faceapi.resizeResults(detections, displaySize);
-
-                Biometrics.drawPrecisionOverlay(canvasCtx, resizedDetections, attributes, showLandmarks);
+                Biometrics.drawPrecisionOverlay(canvasCtx, detections, attributes, showLandmarks);
                 canvasHasDrawing = true;
 
                 const validAttributes = attributes
@@ -1182,6 +1357,13 @@ document.addEventListener("DOMContentLoaded", () => {
                     .map((attr) => ({ ...attr, pose: latestLiveness.pose }));
                 const predictions = formatFacePredictions(validAttributes);
                 window.latestFacePredictions = predictions;
+
+                const activePred = predictions[selectedIdx] || predictions[0];
+                const topExpr = activePred?.expressions?.[0];
+                if (topExpr) {
+                    emotionTimeline.record(topExpr.emotion, topExpr.score, now);
+                }
+
                 if (readoutSource === "live") {
                     readoutRenderer.render(predictions, null, getSignalMeta(false));
                 }
@@ -1205,11 +1387,11 @@ document.addEventListener("DOMContentLoaded", () => {
                     Math.round(1000 / Math.max(emaLatencyMs, TARGET_FRAME_INTERVAL_MS)),
                     60
                 );
-                const label = activeMode === "ssd"
+                const modeLabel = activeMode === "ssd"
                     ? "SSD"
                     : `Tiny·${TINY_INPUT_SIZES[tinySizeIdx]}`;
                 const lmLabel = showLandmarks ? "LM:On" : "LM:Off";
-                perfStatsEl.textContent = `${label} · ${lmLabel} · ~${effectiveFps} FPS · ${Math.round(emaLatencyMs)} ms`;
+                perfStatsEl.textContent = `${runtimeLabel}·${runtimeBackend} · ${modeLabel} · ${lmLabel} · ~${effectiveFps} FPS · ${Math.round(emaLatencyMs)} ms`;
             }
         } finally {
             isDetecting = false;
@@ -1234,7 +1416,9 @@ document.addEventListener("DOMContentLoaded", () => {
             if (perfStatsEl) {
                 perfStatsEl.textContent = "Loading TinyFace (~1.05 MB)...";
             }
-            await ensureModelsLoaded(activeMode, identityEnabled);
+            const info = await engine.init(activeMode, identityEnabled);
+            runtimeLabel = info.kind;
+            runtimeBackend = info.backend || "webgl";
             setStatusIndicator("live", "Live");
             startDetectionLoop();
         } catch (error) {
@@ -1253,6 +1437,7 @@ document.addEventListener("DOMContentLoaded", () => {
         retryBtn.addEventListener("click", () => {
             setStatusIndicator("loading", "Retrying");
             window.cameraReadyPromise = initCamera();
+window.cameraReadyPromise.catch(() => {});
             run();
             if (typeof window.startIntroSequence === "function") {
                 window.startIntroSequence();

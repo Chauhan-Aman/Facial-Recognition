@@ -12,10 +12,10 @@
     <meta name="theme-color" content="#0a0c0f">
     <title>Facial Recognition</title>
     <link rel="manifest" href="./manifest.webmanifest">
-    <link rel="stylesheet" href="./css/styles.css?v=6">
-    <link rel="stylesheet" href="./css/typing.css?v=6">
-    <link rel="stylesheet" href="./css/blink.css?v=6">
-    <link rel="stylesheet" href="./css/GridScan.css?v=6">
+    <link rel="stylesheet" href="./css/styles.css?v=8">
+    <link rel="stylesheet" href="./css/typing.css?v=8">
+    <link rel="stylesheet" href="./css/blink.css?v=8">
+    <link rel="stylesheet" href="./css/GridScan.css?v=8">
 </head>
 
 <body>
@@ -157,6 +157,14 @@
                             </div>
                             <div id="expressions-list" class="expressions-list"></div>
                         </div>
+
+                        <div id="timeline-section" class="timeline-section">
+                            <div class="section-heading">
+                                <span>SESSION EMOTION TIMELINE</span>
+                                <span id="timeline-summary" class="top-emotion">--</span>
+                            </div>
+                            <canvas id="emotion-timeline-canvas" class="timeline-canvas" height="56"></canvas>
+                        </div>
                     </div>
 
                     <div id="identity-panel" class="identity-panel" hidden>
@@ -187,10 +195,9 @@
 
     <canvas id="canvasimg" hidden></canvas>
 
-    <script src="./scripts/face-api.min.js"></script>
-    <script src="./scripts/biometrics.js?v=6"></script>
-    <script src="./scripts/Script.js?v=6"></script>
-    <script src="./scripts/transitions.js?v=6"></script>
+    <script src="./scripts/biometrics.js?v=8"></script>
+    <script src="./scripts/Script.js?v=8"></script>
+    <script src="./scripts/transitions.js?v=8"></script>
 </body>
 
 </html>

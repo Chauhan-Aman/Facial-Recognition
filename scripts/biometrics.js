@@ -1,13 +1,33 @@
 /**
- * Biometric geometry, local identity storage, precision canvas overlays, and export helpers.
+ * Biometric geometry, pure-JS 1:N FaceMatcher, session emotion timeline,
+ * precision canvas overlays, and export helpers.
  */
 (() => {
     const STORAGE_KEY = "fr_enrolled_subjects_v1";
     const EAR_CLOSE_THRESHOLD = 0.21;
     const EAR_OPEN_THRESHOLD = 0.24;
     const MAX_SAMPLES_PER_SUBJECT = 5;
+    const TIMELINE_INTERVAL_MS = 500;
+    const TIMELINE_MAX_POINTS = 60;
+
+    const EMOTION_COLORS = {
+        happy: "#34d399",
+        neutral: "#8d98a8",
+        surprised: "#e5a93c",
+        sad: "#60a5fa",
+        angry: "#e5534b",
+        fearful: "#a78bfa",
+        disgusted: "#a3e635",
+    };
 
     const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+    const getPositions = (landmarksOrPositions) => {
+        if (!landmarksOrPositions) return null;
+        if (Array.isArray(landmarksOrPositions)) return landmarksOrPositions;
+        if (Array.isArray(landmarksOrPositions.positions)) return landmarksOrPositions.positions;
+        return null;
+    };
 
     const computeEyeAspectRatio = (eyePts) => {
         if (!eyePts || eyePts.length < 6) return 0.3;
@@ -17,20 +37,16 @@
         return (v1 + v2) / (2 * h);
     };
 
-    const estimateHeadPose = (landmarks) => {
-        if (!landmarks) return "Unknown";
-        const jaw = landmarks.getJawOutline();
-        const nose = landmarks.getNose();
-        const leftEye = landmarks.getLeftEye();
-        const rightEye = landmarks.getRightEye();
-        if (!jaw.length || !nose.length || !leftEye.length || !rightEye.length) {
-            return "Unknown";
-        }
+    const estimateHeadPose = (landmarksOrPositions) => {
+        const pts = getPositions(landmarksOrPositions);
+        if (!pts || pts.length < 48) return "Unknown";
 
-        const noseTip = nose[3] || nose[0];
-        const leftJaw = jaw[0];
-        const rightJaw = jaw[16];
-        const chin = jaw[8];
+        const leftJaw = pts[0];
+        const rightJaw = pts[16];
+        const chin = pts[8];
+        const noseTip = pts[30] || pts[27];
+        const leftEye = pts.slice(36, 42);
+        const rightEye = pts.slice(42, 48);
 
         const eyeMidY =
             (leftEye.reduce((sum, p) => sum + p.y, 0) / leftEye.length +
@@ -59,12 +75,14 @@
         const posesSeen = new Set();
 
         return {
-            update: (landmarks) => {
-                if (!landmarks) {
+            update: (landmarksOrPositions) => {
+                const pts = getPositions(landmarksOrPositions);
+                if (!pts || pts.length < 48) {
                     return { blinkCount, status: "Off (LM disabled)", pose: "N/A", ear: null };
                 }
-                const leftEar = computeEyeAspectRatio(landmarks.getLeftEye());
-                const rightEar = computeEyeAspectRatio(landmarks.getRightEye());
+
+                const leftEar = computeEyeAspectRatio(pts.slice(36, 42));
+                const rightEar = computeEyeAspectRatio(pts.slice(42, 48));
                 const ear = (leftEar + rightEar) * 0.5;
 
                 if (!wasClosed && ear < EAR_CLOSE_THRESHOLD) {
@@ -74,7 +92,7 @@
                     blinkCount += 1;
                 }
 
-                lastPose = estimateHeadPose(landmarks);
+                lastPose = estimateHeadPose(pts);
                 if (lastPose !== "Unknown") posesSeen.add(lastPose);
 
                 const verified = blinkCount >= 1 || posesSeen.size >= 2;
@@ -93,7 +111,16 @@
         };
     };
 
-    // Local identity storage (1:N face matching)
+    // Pure-JS Euclidean 1:N matcher (removes main-thread dependency on face-api.min.js)
+    const euclideanDistance = (a, b) => {
+        let sum = 0;
+        for (let i = 0; i < a.length; i++) {
+            const diff = a[i] - b[i];
+            sum += diff * diff;
+        }
+        return Math.sqrt(sum);
+    };
+
     const loadEnrolledSubjects = () => {
         try {
             const raw = localStorage.getItem(STORAGE_KEY);
@@ -121,10 +148,30 @@
 
     const buildFaceMatcher = (subjects, threshold = 0.55) => {
         if (!subjects || subjects.length === 0) return null;
-        const labeled = subjects.map(
-            (item) => new faceapi.LabeledFaceDescriptors(item.label, item.descriptors)
-        );
-        return new faceapi.FaceMatcher(labeled, threshold);
+        return {
+            findBestMatch: (descriptor) => {
+                let bestLabel = "unknown";
+                let bestDistance = Infinity;
+
+                for (let i = 0; i < subjects.length; i++) {
+                    const subj = subjects[i];
+                    if (!subj.descriptors.length) continue;
+                    let total = 0;
+                    for (let j = 0; j < subj.descriptors.length; j++) {
+                        total += euclideanDistance(descriptor, subj.descriptors[j]);
+                    }
+                    const meanDist = total / subj.descriptors.length;
+                    if (meanDist < bestDistance) {
+                        bestDistance = meanDist;
+                        bestLabel = subj.label;
+                    }
+                }
+
+                return bestDistance < threshold
+                    ? { label: bestLabel, distance: bestDistance }
+                    : { label: "unknown", distance: bestDistance };
+            },
+        };
     };
 
     const upsertSubjectDescriptor = (subjects, rawLabel, descriptor) => {
@@ -153,6 +200,112 @@
         const next = subjects.filter((item) => item.label !== label);
         saveEnrolledSubjects(next);
         return next;
+    };
+
+    const createEmotionTimeline = (canvasEl, summaryEl) => {
+        const points = [];
+        let lastRecordedAt = 0;
+
+        const draw = () => {
+            if (!canvasEl) return;
+            const cssWidth = Math.max(200, canvasEl.clientWidth || 300);
+            const cssHeight = 56;
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+            if (canvasEl.width !== Math.round(cssWidth * dpr) || canvasEl.height !== Math.round(cssHeight * dpr)) {
+                canvasEl.width = Math.round(cssWidth * dpr);
+                canvasEl.height = Math.round(cssHeight * dpr);
+            }
+
+            const ctx = canvasEl.getContext("2d");
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, cssWidth, cssHeight);
+
+            const plotBottom = cssHeight - 8;
+            const plotHeight = plotBottom - 6;
+
+            // Hairline guides at 0%, 50%, 100%
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+            ctx.lineWidth = 1;
+            [6, 6 + plotHeight * 0.5, plotBottom].forEach((y) => {
+                ctx.beginPath();
+                ctx.moveTo(0, Math.round(y) + 0.5);
+                ctx.lineTo(cssWidth, Math.round(y) + 0.5);
+                ctx.stroke();
+            });
+
+            if (points.length === 0) {
+                if (summaryEl) summaryEl.textContent = "No samples";
+                return;
+            }
+
+            const stepX = points.length > 1 ? cssWidth / (TIMELINE_MAX_POINTS - 1) : 0;
+            const startX = cssWidth - (points.length - 1) * stepX;
+
+            // Dominant emotion color strip along bottom
+            const segW = Math.max(3, stepX || cssWidth);
+            points.forEach((pt, idx) => {
+                const x = points.length > 1 ? startX + idx * stepX : 0;
+                ctx.fillStyle = EMOTION_COLORS[pt.emotion] || "#8d98a8";
+                ctx.fillRect(x, cssHeight - 4, segW + 0.5, 4);
+            });
+
+            // Confidence sparkline & subtle area fill
+            ctx.beginPath();
+            points.forEach((pt, idx) => {
+                const x = points.length > 1 ? startX + idx * stepX : cssWidth;
+                const y = plotBottom - Math.max(0, Math.min(1, pt.score)) * plotHeight;
+                if (idx === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+            ctx.strokeStyle = "#34d399";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            if (points.length > 1) {
+                ctx.lineTo(cssWidth, plotBottom);
+                ctx.lineTo(startX, plotBottom);
+                ctx.closePath();
+                ctx.fillStyle = "rgba(52, 211, 153, 0.12)";
+                ctx.fill();
+            }
+
+            if (summaryEl) {
+                const latest = points[points.length - 1];
+                let peak = latest;
+                for (let i = 0; i < points.length; i++) {
+                    if (points[i].score > peak.score) peak = points[i];
+                }
+                summaryEl.textContent = `${latest.emotion} · Peak ${peak.emotion} ${Math.round(peak.score * 100)}%`;
+            }
+        };
+
+        const record = (emotion, score, now = performance.now()) => {
+            if (!emotion || now - lastRecordedAt < TIMELINE_INTERVAL_MS) return;
+            lastRecordedAt = now;
+            points.push({
+                t: Date.now(),
+                emotion,
+                score: Number(score.toFixed(3)),
+            });
+            if (points.length > TIMELINE_MAX_POINTS) {
+                points.shift();
+            }
+            draw();
+        };
+
+        const clear = () => {
+            points.length = 0;
+            lastRecordedAt = 0;
+            draw();
+        };
+
+        return {
+            record,
+            draw,
+            clear,
+            getPoints: () => points.map((p) => ({ ...p })),
+        };
     };
 
     const getBox = (det) => (det.detection ? det.detection.box : det.box);
@@ -201,10 +354,10 @@
                 "#34d399"
             );
 
-            if (showLandmarks && det.landmarks && det.landmarks.positions) {
+            const pts = det.positions || getPositions(det.landmarks);
+            if (showLandmarks && pts && pts.length) {
                 ctx.fillStyle = "rgba(238, 242, 246, 0.78)";
                 ctx.beginPath();
-                const pts = det.landmarks.positions;
                 for (let i = 0; i < pts.length; i++) {
                     const px = pts[i].x;
                     const py = pts[i].y;
@@ -225,7 +378,7 @@
                 }
                 const conf = Math.round(attr.genderProbability * 100);
                 const age = Math.round(attr.age);
-                const idPrefix = attr.identity && attr.identity.label !== "Unknown"
+                const idPrefix = attr.identity && attr.identity.label !== "unknown" && attr.identity.label !== "Unknown"
                     ? `${attr.identity.label} · `
                     : "";
                 const label = topEmotion
@@ -269,7 +422,9 @@
                 isSelected ? 2.5 : 1.5
             );
 
-            const idName = pred?.identity && pred.identity !== "Unknown" ? ` · ${pred.identity}` : "";
+            const idName = pred?.identity && pred.identity !== "unknown" && pred.identity !== "Unknown"
+                ? ` · ${pred.identity}`
+                : "";
             const tag = `#${idx + 1}${idName}`;
             ctx.font = '600 11px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace';
             const padX = 6;
@@ -325,6 +480,7 @@
     window.Biometrics = {
         estimateHeadPose,
         createLivenessTracker,
+        createEmotionTimeline,
         loadEnrolledSubjects,
         buildFaceMatcher,
         upsertSubjectDescriptor,

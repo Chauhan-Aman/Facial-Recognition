@@ -1,4 +1,4 @@
-const CACHE_NAME = "facial-recognition-v1";
+const CACHE_NAME = "facial-recognition-v2";
 const MODEL_OR_LIB_PATTERN = /^(\/models\/|\/scripts\/face-api\.min\.js)/;
 
 self.addEventListener("install", () => {
@@ -19,7 +19,7 @@ self.addEventListener("fetch", (event) => {
     const url = new URL(req.url);
     if (url.origin !== self.location.origin) return;
 
-    // Cache-first for immutable ML weights & face-api bundle
+    // Cache-first for ML weights & face-api runtime bundle
     if (MODEL_OR_LIB_PATTERN.test(url.pathname)) {
         event.respondWith(
             caches.match(req).then((cached) => {
@@ -49,4 +49,3 @@ self.addEventListener("fetch", (event) => {
             .catch(() => caches.match(req))
     );
 });
-
